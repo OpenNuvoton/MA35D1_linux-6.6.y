@@ -360,13 +360,9 @@ static int ma35_drm_probe(struct platform_device *pdev)
 	}
 
 #ifdef CONFIG_DRM_FBDEV_EMULATION
-	if (mem_node) {
-		drm_fbdev_generic_setup(drm_dev, preferred_bpp);
+	drm_fbdev_dma_setup(drm_dev, preferred_bpp);
+	if (mem_node)
 		ma35_fbdev_backup_memory(priv, &res);
-	} else {
-		dev_dbg(dev,
-			"Reserved memory node not present. Driver will try dynamic allocation\n");
-	}
 #endif
 
 	return 0;
