@@ -9,6 +9,7 @@
 
 #include <linux/bitfield.h>
 #include <linux/clk.h>
+#include <linux/delay.h>
 #include <linux/mfd/syscon.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -16,10 +17,12 @@
 #include <linux/of_reserved_mem.h>
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
+#include <linux/reset.h>
 #include <linux/types.h>
 #include <linux/pm_runtime.h>
 
 #include <drm/drm_atomic_helper.h>
+#include <drm/drm_client.h>
 #include <drm/drm_drv.h>
 #include <drm/drm_fb_helper.h>
 #include <drm/drm_fbdev_dma.h>
@@ -203,6 +206,31 @@ static int ma35_clocks_prepare(struct ma35_drm *priv)
 	return 0;
 }
 
+static int ma35_reset_if_idle(struct ma35_drm *priv)
+{
+	struct device *dev = priv->drm_dev.dev;
+	struct reset_control *rstc;
+	u32 panel = 0;
+
+	rstc = devm_reset_control_get_optional_exclusive(dev, NULL);
+	if (IS_ERR(rstc))
+		return dev_err_probe(dev, PTR_ERR(rstc), "Failed to get reset\n");
+	if (!rstc)
+		return 0;
+
+	regmap_read(priv->regmap, MA35_PANEL_CONFIG, &panel);
+	if (panel & MA35_PANEL_DATA_ENABLE_ENABLE) {
+		dev_info(dev, "display active, skipping reset\n");
+		return 0;
+	}
+
+	reset_control_assert(rstc);
+	usleep_range(10, 20);
+	reset_control_deassert(rstc);
+
+	return 0;
+}
+
 static int ma35_clocks_unprepare(struct ma35_drm *priv)
 {
 	struct clk **clocks[] = {
@@ -297,6 +325,10 @@ static int ma35_drm_probe(struct platform_device *pdev)
 		goto error_reserved_mem;
 	}
 
+	ret = ma35_reset_if_idle(priv);
+	if (ret)
+		goto error_clocks;
+
 	ret = devm_request_irq(dev, irq, ma35_drm_irq_handler, 0,
 			       dev_name(dev), priv);
 	if (ret) {
@@ -359,15 +391,17 @@ static int ma35_drm_probe(struct platform_device *pdev)
 		break;
 	}
 
-#ifdef CONFIG_DRM_FBDEV_EMULATION
-	if (mem_node) {
-		drm_fbdev_generic_setup(drm_dev, preferred_bpp);
+	drm_fbdev_dma_setup(drm_dev, preferred_bpp);
+
+	if (mem_node)
 		ma35_fbdev_backup_memory(priv, &res);
-	} else {
+	else
 		dev_dbg(dev,
 			"Reserved memory node not present. Driver will try dynamic allocation\n");
-	}
-#endif
+
+	/* Without fbcon nothing sets the first mode on fbdev, so request it */
+	if (IS_ENABLED(CONFIG_DRM_FBDEV_EMULATION) && !IS_ENABLED(CONFIG_FRAMEBUFFER_CONSOLE))
+		drm_client_dev_hotplug(drm_dev);
 
 	return 0;
 

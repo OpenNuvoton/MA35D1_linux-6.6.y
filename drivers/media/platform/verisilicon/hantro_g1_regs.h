@@ -340,6 +340,7 @@
 #define     G1_REG_PP_RGB_16(v) ((v) ? BIT(28) : 0)
 #define G1_REG_PP_SCALING1		G1_SWREG(80)
 #define     G1_REG_PP_PADD_B(v)	(((v) << 18) & GENMASK(22, 18))
+#define G1_REG_PP_SCALING2		G1_SWREG(81)
 #define G1_REG_PP_MASK_R		G1_SWREG(82)
 #define G1_REG_PP_MASK_G		G1_SWREG(83)
 #define G1_REG_PP_MASK_B		G1_SWREG(84)
@@ -348,9 +349,10 @@
 #define     G1_REG_PP_CONTROL_OUT_FMT(v) (((v) << 26) & GENMASK(28, 26))
 #define     G1_REG_PP_CONTROL_OUT_HEIGHT(v) (((v) << 15) & GENMASK(25, 15))
 #define     G1_REG_PP_CONTROL_OUT_WIDTH(v) (((v) << 4) & GENMASK(14, 4))
+#define G1_REG_PP_INPUT_FMT_EXT		G1_SWREG(86)
 #define G1_REG_PP_MASK1_ORIG_WIDTH	G1_SWREG(88)
 #define     G1_REG_PP_ORIG_WIDTH(v)	(((v) << 23) & GENMASK(31, 23))
-#define G1_REG_PP_DISPLAY_WIDTH		G1_SWREG(92)
+#define G1_REG_PP_DISPLAY_WIDTH_IN_EXT	G1_SWREG(92)
 #define G1_REG_PP_FUSE			G1_SWREG(99)
 
 #endif /* HANTRO_G1_REGS_H_ */

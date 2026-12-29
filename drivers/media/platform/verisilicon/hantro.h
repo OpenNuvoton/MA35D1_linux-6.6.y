@@ -39,6 +39,7 @@ struct hantro_postproc_ops;
 #define HANTRO_HEVC_DECODER	BIT(19)
 #define HANTRO_VP9_DECODER	BIT(20)
 #define HANTRO_AV1_DECODER	BIT(21)
+#define HANTRO_JPEG_DECODER	BIT(22)
 #define HANTRO_DECODERS		0xffff0000
 
 /**
@@ -78,6 +79,9 @@ struct hantro_irq {
  * @legacy_regs:		core uses legacy register set
  * @late_postproc:		postproc must be set up at the end of the job
  * @shared_devices:		an array of device ids that cannot run concurrently
+ * @pp_scaler:			post-processor can scale (CAPTURE size may differ from the coded size)
+ * @force_postproc:		optional, if it points to a true value every
+ *				decoder context uses the post-processor (debug aid)
  */
 struct hantro_variant {
 	unsigned int enc_offset;
@@ -103,6 +107,8 @@ struct hantro_variant {
 	unsigned int legacy_regs : 1;
 	unsigned int late_postproc : 1;
 	const struct of_device_id *shared_devices;
+	unsigned int pp_scaler : 1;
+	const bool *force_postproc;
 };
 
 /**
@@ -115,6 +121,7 @@ struct hantro_variant {
  * @HANTRO_MODE_HEVC_DEC: HEVC decoder.
  * @HANTRO_MODE_VP9_DEC: VP9 decoder.
  * @HANTRO_MODE_AV1_DEC: AV1 decoder
+ * @HANTRO_MODE_JPEG_DEC: JPEG decoder (baseline, G1 family)
  */
 enum hantro_codec_mode {
 	HANTRO_MODE_NONE = -1,
@@ -125,6 +132,7 @@ enum hantro_codec_mode {
 	HANTRO_MODE_HEVC_DEC,
 	HANTRO_MODE_VP9_DEC,
 	HANTRO_MODE_AV1_DEC,
+	HANTRO_MODE_JPEG_DEC,
 };
 
 /*
@@ -229,6 +237,7 @@ struct hantro_dev {
  * @src_fmt:		V4L2 pixel format of active source format.
  * @vpu_dst_fmt:	Descriptor of active destination format.
  * @dst_fmt:		V4L2 pixel format of active destination format.
+ * @ref_fmt:		V4L2 pixel format of the reference frames format.
  *
  * @ctrl_handler:	Control handler used to register controls.
  * @jpeg_quality:	User-specified JPEG compression quality.
@@ -258,6 +267,7 @@ struct hantro_ctx {
 	struct v4l2_pix_format_mplane src_fmt;
 	const struct hantro_fmt *vpu_dst_fmt;
 	struct v4l2_pix_format_mplane dst_fmt;
+	struct v4l2_pix_format_mplane ref_fmt;
 
 	struct v4l2_ctrl_handler ctrl_handler;
 	int jpeg_quality;
@@ -266,6 +276,13 @@ struct hantro_ctx {
 	const struct hantro_codec_ops *codec_ops;
 	struct hantro_postproc_ctx postproc;
 	bool need_postproc;
+	/* Visible size set by the application (OUTPUT S_SELECTION CROP), 0 = none; PP input crop */
+	u32 crop_w, crop_h;
+	/* Letterbox (CAPTURE COMPOSE) inside the CAPTURE buffer; width 0 = whole buffer */
+	struct v4l2_rect compose;
+	/* JPEG decoder SOURCE_CHANGE: job hold while userspace restarts CAPTURE, initial event
+	 * still to be sent, formats being rewritten by the driver itself (CAPTURE has buffers) */
+	bool jpeg_src_chg, jpeg_src_chg_sub, jpeg_initial_evt, jpeg_chg_apply, jpeg_stop_pending;
 
 	/* Specific for particular codec modes. */
 	union {
@@ -275,6 +292,7 @@ struct hantro_ctx {
 		struct hantro_hevc_dec_hw_ctx hevc_dec;
 		struct hantro_vp9_dec_hw_ctx vp9_dec;
 		struct hantro_av1_dec_hw_ctx av1_dec;
+		struct hantro_jpeg_dec_hw_ctx jpeg_dec;
 	};
 };
 
@@ -316,14 +334,35 @@ struct hantro_postproc_regs {
 	struct hantro_reg out_swap32;
 	struct hantro_reg out_endian;
 	struct hantro_reg out_luma_base;
+	struct hantro_reg out_chroma_base;
 	struct hantro_reg input_width;
 	struct hantro_reg input_height;
 	struct hantro_reg output_width;
 	struct hantro_reg output_height;
 	struct hantro_reg input_fmt;
+	struct hantro_reg input_fmt_es;
 	struct hantro_reg output_fmt;
 	struct hantro_reg orig_width;
 	struct hantro_reg display_width;
+	struct hantro_reg input_width_ext;
+	struct hantro_reg crop_startx, crop_starty, crop_startx_ext, crop_starty_ext;
+	struct hantro_reg crop8_r_e, crop8_d_e;
+	struct hantro_reg input_height_ext;
+	struct hantro_reg output_width_ext;
+	struct hantro_reg output_height_ext;
+	struct hantro_reg hor_scale_mode;
+	struct hantro_reg ver_scale_mode;
+	struct hantro_reg scale_wratio;
+	struct hantro_reg scale_hratio;
+	struct hantro_reg wscale_invra;
+	struct hantro_reg hscale_invra;
+	/* RGB output: pixel size, pad positions, channel masks, YCbCr range and matrix */
+	struct hantro_reg out_swap16;
+	struct hantro_reg out_rgb16, ycbcr_range;
+	struct hantro_reg rgb_r_padd, rgb_g_padd, rgb_b_padd;
+	struct hantro_reg r_mask, g_mask, b_mask;
+	struct hantro_reg contrast_thr1, contrast_thr2, contrast_off1, contrast_off2;
+	struct hantro_reg coeff_a1, coeff_a2, coeff_b, coeff_c, coeff_d, coeff_e, coeff_f;
 };
 
 struct hantro_vp9_decoded_buffer_info {
@@ -473,11 +512,21 @@ hantro_get_dst_buf(struct hantro_ctx *ctx)
 bool hantro_needs_postproc(const struct hantro_ctx *ctx,
 			   const struct hantro_fmt *fmt);
 
+/* JPEG decoding always goes through the post-processor (combined mode, no decoder output) */
+static inline bool hantro_is_jpeg_dec(const struct hantro_ctx *ctx)
+{
+	return !ctx->is_encoder && ctx->vpu_src_fmt &&
+	       ctx->vpu_src_fmt->codec_mode == HANTRO_MODE_JPEG_DEC;
+}
+
+dma_addr_t
+hantro_postproc_get_dec_buf_addr(struct hantro_ctx *ctx, int index);
+
 static inline dma_addr_t
 hantro_get_dec_buf_addr(struct hantro_ctx *ctx, struct vb2_buffer *vb)
 {
 	if (hantro_needs_postproc(ctx, ctx->vpu_dst_fmt))
-		return ctx->postproc.dec_q[vb->index].dma;
+		return hantro_postproc_get_dec_buf_addr(ctx, vb->index);
 	return vb2_dma_contig_plane_dma_addr(vb, 0);
 }
 
@@ -489,8 +538,16 @@ vb2_to_hantro_decoded_buf(struct vb2_buffer *buf)
 
 void hantro_postproc_disable(struct hantro_ctx *ctx);
 void hantro_postproc_enable(struct hantro_ctx *ctx);
+int hantro_postproc_init(struct hantro_ctx *ctx);
 void hantro_postproc_free(struct hantro_ctx *ctx);
-int hantro_postproc_alloc(struct hantro_ctx *ctx);
+bool hantro_postproc_forced(const struct hantro_ctx *ctx);
+bool hantro_postproc_crop_valid(const struct hantro_ctx *ctx, u32 coded_w, u32 coded_h);
+void hantro_postproc_compose(const struct hantro_ctx *ctx, struct v4l2_rect *r);
+bool hantro_postproc_crop(const struct hantro_ctx *ctx, u32 *w, u32 *h);
+bool hantro_postproc_scale_ok(const struct hantro_ctx *ctx);
+bool hantro_postproc_try_size(const struct hantro_ctx *ctx, u32 *width, u32 *height,
+			      bool pp_only, bool mix_rule);
+bool hantro_postproc_is_rgb(u32 fourcc);
 int hanto_postproc_enum_framesizes(struct hantro_ctx *ctx,
 				   struct v4l2_frmsizeenum *fsize);
 

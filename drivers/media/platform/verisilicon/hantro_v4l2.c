@@ -33,6 +33,29 @@
 static int hantro_set_fmt_out(struct hantro_ctx *ctx,
 			      struct v4l2_pix_format_mplane *pix_mp,
 			      bool need_postproc);
+/*
+ * Set or clear (NULL) the letterbox rectangle. Painting the borders needs a
+ * kernel mapping of the CAPTURE buffers, so only a letterboxed queue gets one.
+ * The caller makes sure no buffers are allocated yet.
+ */
+static void hantro_set_compose(struct hantro_ctx *ctx, const struct v4l2_rect *r)
+{
+	struct vb2_queue *vq = v4l2_m2m_get_dst_vq(ctx->fh.m2m_ctx);
+
+	if (r)
+		ctx->compose = *r;
+	else
+		ctx->compose.width = ctx->compose.height = 0;
+
+	/* An encoder always needs the mapping of its CAPTURE queue */
+	if (ctx->is_encoder)
+		return;
+	if (r)
+		vq->dma_attrs &= ~DMA_ATTR_NO_KERNEL_MAPPING;
+	else
+		vq->dma_attrs |= DMA_ATTR_NO_KERNEL_MAPPING;
+}
+
 static int hantro_set_fmt_cap(struct hantro_ctx *ctx,
 			      struct v4l2_pix_format_mplane *pix_mp);
 
@@ -126,6 +149,31 @@ hantro_find_format(const struct hantro_ctx *ctx, u32 fourcc)
 	return NULL;
 }
 
+static int
+hantro_set_reference_frames_format(struct hantro_ctx *ctx)
+{
+	const struct hantro_fmt *fmt;
+	int dst_bit_depth = hantro_get_format_depth(ctx->vpu_dst_fmt->fourcc);
+
+	fmt = hantro_get_default_fmt(ctx, false, dst_bit_depth, HANTRO_AUTO_POSTPROC);
+	if (!fmt)
+		return -EINVAL;
+
+	ctx->ref_fmt.width = ctx->src_fmt.width;
+	ctx->ref_fmt.height = ctx->src_fmt.height;
+
+	if (hantro_is_jpeg_dec(ctx)) {
+		/* The PP input is the macroblock aligned picture, not limited by the native format */
+		ctx->ref_fmt.width = ALIGN(ctx->ref_fmt.width, MB_DIM);
+		ctx->ref_fmt.height = ALIGN(ctx->ref_fmt.height, MB_DIM);
+	} else {
+		v4l2_apply_frmsize_constraints(&ctx->ref_fmt.width, &ctx->ref_fmt.height,
+					       &fmt->frmsize);
+	}
+	return v4l2_fill_pixfmt_mp(&ctx->ref_fmt, fmt->fourcc,
+				   ctx->ref_fmt.width, ctx->ref_fmt.height);
+}
+
 const struct hantro_fmt *
 hantro_get_default_fmt(const struct hantro_ctx *ctx, bool bitstream,
 		       int bit_depth, bool need_postproc)
@@ -178,7 +226,8 @@ static int vidioc_enum_framesizes(struct file *file, void *priv,
 
 	/* For non-coded formats check if postprocessing scaling is possible */
 	if (fmt->codec_mode == HANTRO_MODE_NONE) {
-		if (hantro_needs_postproc(ctx, fmt))
+		if (hantro_needs_postproc(ctx, fmt) ||
+		    (!ctx->is_encoder && ctx->dev->variant->pp_scaler))
 			return hanto_postproc_enum_framesizes(ctx, fsize);
 		else
 			return -ENOTTY;
@@ -190,8 +239,29 @@ static int vidioc_enum_framesizes(struct file *file, void *priv,
 
 	fsize->type = V4L2_FRMSIZE_TYPE_STEPWISE;
 	fsize->stepwise = fmt->frmsize;
+	/*
+	 * JPEG accepts any size on OUTPUT, the driver aligns and crops it. A step of
+	 * 16 would make userspace reject sizes such as 1080 lines.
+	 */
+	if (fmt->codec_mode == HANTRO_MODE_JPEG_DEC)
+		fsize->stepwise.step_width = fsize->stepwise.step_height = 1;
 
 	return 0;
+}
+
+static bool hantro_native_has_fourcc(const struct hantro_ctx *ctx, u32 fourcc)
+{
+	const struct hantro_fmt *formats;
+	unsigned int i, num_fmts;
+
+	if (hantro_postproc_forced(ctx))
+		return false;
+	formats = hantro_get_formats(ctx, &num_fmts, HANTRO_AUTO_POSTPROC);
+	for (i = 0; i < num_fmts; i++)
+		if (formats[i].codec_mode == HANTRO_MODE_NONE &&
+		    formats[i].fourcc == fourcc)
+			return true;
+	return false;
 }
 
 static int vidioc_enum_fmt(struct file *file, void *priv,
@@ -216,6 +286,9 @@ static int vidioc_enum_fmt(struct file *file, void *priv,
 	skip_mode_none = capture == ctx->is_encoder;
 
 	formats = hantro_get_formats(ctx, &num_fmts, HANTRO_AUTO_POSTPROC);
+	/* With the post-processor forced on, only post-processed raw formats */
+	if (capture && hantro_postproc_forced(ctx))
+		num_fmts = 0;
 	for (i = 0; i < num_fmts; i++) {
 		bool mode_none = formats[i].codec_mode == HANTRO_MODE_NONE;
 		fmt = &formats[i];
@@ -226,6 +299,8 @@ static int vidioc_enum_fmt(struct file *file, void *priv,
 			continue;
 		if (j == f->index) {
 			f->pixelformat = fmt->fourcc;
+			if (!capture && !ctx->is_encoder && fmt->codec_mode == HANTRO_MODE_JPEG_DEC)
+				f->flags |= V4L2_FMT_FLAG_DYN_RESOLUTION;
 			return 0;
 		}
 		++j;
@@ -243,6 +318,9 @@ static int vidioc_enum_fmt(struct file *file, void *priv,
 		fmt = &formats[i];
 
 		if (!hantro_check_depth_match(fmt, ctx->bit_depth))
+			continue;
+		/* a post-processed variant of a native format is the same V4L2 format */
+		if (hantro_native_has_fourcc(ctx, fmt->fourcc))
 			continue;
 		if (j == f->index) {
 			f->pixelformat = fmt->fourcc;
@@ -299,7 +377,7 @@ static int hantro_try_fmt(const struct hantro_ctx *ctx,
 	const struct hantro_fmt *fmt;
 	const struct hantro_fmt *vpu_fmt;
 	bool capture = V4L2_TYPE_IS_CAPTURE(type);
-	bool coded;
+	bool coded, scaled = false, pp;
 
 	coded = capture == ctx->is_encoder;
 
@@ -322,40 +400,67 @@ static int hantro_try_fmt(const struct hantro_ctx *ctx,
 		vpu_fmt = hantro_find_format(ctx, ctx->dst_fmt.pixelformat);
 	} else {
 		/*
-		 * Width/height on the CAPTURE end of a decoder are ignored and
-		 * replaced by the OUTPUT ones.
+		 * Width/height on the CAPTURE end of a decoder are replaced by the
+		 * OUTPUT ones, unless the post-processor can scale to the request.
 		 */
-		pix_mp->width = ctx->src_fmt.width;
-		pix_mp->height = ctx->src_fmt.height;
+		if (ctx->dev->variant->pp_scaler)
+			scaled = hantro_postproc_try_size(ctx, &pix_mp->width,
+							  &pix_mp->height,
+							  hantro_postproc_is_rgb(fmt->fourcc), false);
+		else {
+			pix_mp->width = ctx->src_fmt.width;
+			pix_mp->height = ctx->src_fmt.height;
+		}
 		vpu_fmt = fmt;
+		/* The RGB conversion follows the colorimetry of the stream (set on OUTPUT) */
+		if (hantro_postproc_is_rgb(fmt->fourcc) && !pix_mp->colorspace) {
+			pix_mp->colorspace = ctx->src_fmt.colorspace;
+			pix_mp->ycbcr_enc = ctx->src_fmt.ycbcr_enc;
+			pix_mp->quantization = ctx->src_fmt.quantization;
+			pix_mp->xfer_func = ctx->src_fmt.xfer_func;
+		}
+	}
+
+	/* JPEG data is JFIF: BT.601 matrix, full range, sRGB transfer function */
+	if (hantro_is_jpeg_dec(ctx)) {
+		pix_mp->colorspace = V4L2_COLORSPACE_JPEG;
+		pix_mp->ycbcr_enc = V4L2_YCBCR_ENC_601;
+		pix_mp->quantization = V4L2_QUANTIZATION_FULL_RANGE;
+		pix_mp->xfer_func = V4L2_XFER_FUNC_SRGB;
 	}
 
 	pix_mp->field = V4L2_FIELD_NONE;
 
-	v4l2_apply_frmsize_constraints(&pix_mp->width, &pix_mp->height,
-				       &vpu_fmt->frmsize);
+	if (!scaled)
+		v4l2_apply_frmsize_constraints(&pix_mp->width, &pix_mp->height,
+					       &vpu_fmt->frmsize);
+
+	/* With a scaler the PP state follows the requested size, not stale ctx state */
+	pp = (!coded && !ctx->is_encoder && ctx->dev->variant->pp_scaler) ?
+	     (scaled || hantro_postproc_forced(ctx) || fmt->postprocessed) :
+	     hantro_needs_postproc(ctx, fmt);
 
 	if (!coded) {
 		/* Fill remaining fields */
 		v4l2_fill_pixfmt_mp(pix_mp, fmt->fourcc, pix_mp->width,
 				    pix_mp->height);
 		if (ctx->vpu_src_fmt->fourcc == V4L2_PIX_FMT_H264_SLICE &&
-		    !hantro_needs_postproc(ctx, fmt))
+		    !pp)
 			pix_mp->plane_fmt[0].sizeimage +=
 				hantro_h264_mv_size(pix_mp->width,
 						    pix_mp->height);
 		else if (ctx->vpu_src_fmt->fourcc == V4L2_PIX_FMT_VP9_FRAME &&
-			 !hantro_needs_postproc(ctx, fmt))
+			 !pp)
 			pix_mp->plane_fmt[0].sizeimage +=
 				hantro_vp9_mv_size(pix_mp->width,
 						   pix_mp->height);
 		else if (ctx->vpu_src_fmt->fourcc == V4L2_PIX_FMT_HEVC_SLICE &&
-			 !hantro_needs_postproc(ctx, fmt))
+			 !pp)
 			pix_mp->plane_fmt[0].sizeimage +=
 				hantro_hevc_mv_size(pix_mp->width,
 						    pix_mp->height);
 		else if (ctx->vpu_src_fmt->fourcc == V4L2_PIX_FMT_AV1_FRAME &&
-			 !hantro_needs_postproc(ctx, fmt))
+			 !pp)
 			pix_mp->plane_fmt[0].sizeimage +=
 				hantro_av1_mv_size(pix_mp->width,
 						   pix_mp->height);
@@ -423,6 +528,10 @@ hantro_reset_raw_fmt(struct hantro_ctx *ctx, int bit_depth, bool need_postproc)
 	const struct hantro_fmt *raw_vpu_fmt;
 	struct v4l2_pix_format_mplane raw_fmt, *encoded_fmt;
 	int ret;
+
+	if (!ctx->is_encoder && ctx->dev->variant->force_postproc &&
+	    *ctx->dev->variant->force_postproc)
+		need_postproc = HANTRO_FORCE_POSTPROC;
 
 	raw_vpu_fmt = hantro_get_default_fmt(ctx, false, bit_depth, need_postproc);
 	if (!raw_vpu_fmt)
@@ -505,6 +614,7 @@ static int hantro_set_fmt_out(struct hantro_ctx *ctx,
 			      bool need_postproc)
 {
 	struct vb2_queue *vq;
+	u32 req_w = pix_mp->width, req_h = pix_mp->height;
 	int ret;
 
 	vq = v4l2_m2m_get_vq(ctx->fh.m2m_ctx,
@@ -544,6 +654,17 @@ static int hantro_set_fmt_out(struct hantro_ctx *ctx,
 
 	ctx->vpu_src_fmt = hantro_find_format(ctx, pix_mp->pixelformat);
 	ctx->src_fmt = *pix_mp;
+	/* JPEG: the visible size is the requested one, in steps of 8 (PP crop granularity) */
+	if (hantro_is_jpeg_dec(ctx)) {
+		if (req_w && req_h && ALIGN(req_w, MB_DIM) == pix_mp->width &&
+		    ALIGN(req_h, MB_DIM) == pix_mp->height) {
+			ctx->crop_w = ALIGN(req_w, 8);
+			ctx->crop_h = ALIGN(req_h, 8);
+		} else {
+			ctx->crop_w = 0;
+			ctx->crop_h = 0;
+		}
+	}
 
 	/*
 	 * Current raw format might have become invalid with newly
@@ -557,7 +678,7 @@ static int hantro_set_fmt_out(struct hantro_ctx *ctx,
 	if (!ctx->is_encoder)
 		hantro_reset_raw_fmt(ctx,
 				     hantro_get_format_depth(pix_mp->pixelformat),
-				     need_postproc);
+				     need_postproc || hantro_is_jpeg_dec(ctx));
 
 	/* Colorimetry information are always propagated. */
 	ctx->dst_fmt.colorspace = pix_mp->colorspace;
@@ -583,7 +704,7 @@ static int hantro_set_fmt_cap(struct hantro_ctx *ctx,
 	/* Change not allowed if queue is busy. */
 	vq = v4l2_m2m_get_vq(ctx->fh.m2m_ctx,
 			     V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
-	if (vb2_is_busy(vq))
+	if (vb2_is_busy(vq) && !ctx->jpeg_chg_apply)
 		return -EBUSY;
 
 	if (ctx->is_encoder) {
@@ -609,6 +730,16 @@ static int hantro_set_fmt_cap(struct hantro_ctx *ctx,
 
 	ctx->vpu_dst_fmt = hantro_find_format(ctx, pix_mp->pixelformat);
 	ctx->dst_fmt = *pix_mp;
+	hantro_set_compose(ctx, NULL);
+	ret = hantro_set_reference_frames_format(ctx);
+	if (ret)
+		return ret;
+	/* PP scaling needed when the CAPTURE size differs from the decoded one */
+	if (!ctx->is_encoder && ctx->dev->variant->pp_scaler)
+		ctx->need_postproc = hantro_postproc_forced(ctx) ||
+				     hantro_is_jpeg_dec(ctx) ||
+				     pix_mp->width != ctx->ref_fmt.width ||
+				     pix_mp->height != ctx->ref_fmt.height;
 
 	/*
 	 * Current raw format might have become invalid with newly
@@ -654,6 +785,58 @@ static int vidioc_g_selection(struct file *file, void *priv,
 {
 	struct hantro_ctx *ctx = fh_to_ctx(priv);
 
+	/*
+	 * Decoder with a PP scaler: the valid picture area of the CAPTURE buffer.  It is the
+	 * whole buffer when the PP scaled, else the SPS visible size (e.g. 1920x1080 in a
+	 * 1920x1088 buffer).
+	 */
+	if (!ctx->is_encoder && ctx->dev->variant->pp_scaler &&
+	    sel->type == V4L2_BUF_TYPE_VIDEO_CAPTURE) {
+		u32 w = ctx->dst_fmt.width, h = ctx->dst_fmt.height;
+
+		switch (sel->target) {
+		case V4L2_SEL_TGT_COMPOSE:
+		case V4L2_SEL_TGT_COMPOSE_DEFAULT:
+		case V4L2_SEL_TGT_COMPOSE_BOUNDS:
+			if (hantro_postproc_crop_valid(ctx, w, h)) {
+				w = ctx->crop_w;
+				h = ctx->crop_h;
+			}
+			sel->r.top = 0;
+			sel->r.left = 0;
+			sel->r.width = w;
+			sel->r.height = h;
+			if (sel->target == V4L2_SEL_TGT_COMPOSE)
+				hantro_postproc_compose(ctx, &sel->r);
+			return 0;
+		default:
+			return -EINVAL;
+		}
+	}
+
+	/* Decoder source crop: the visible part of the coded picture (see s_selection) */
+	if (!ctx->is_encoder && ctx->dev->variant->pp_scaler &&
+	    sel->type == V4L2_BUF_TYPE_VIDEO_OUTPUT) {
+		sel->r.top = 0;
+		sel->r.left = 0;
+		sel->r.width = ctx->src_fmt.width;
+		sel->r.height = ctx->src_fmt.height;
+		switch (sel->target) {
+		case V4L2_SEL_TGT_CROP_DEFAULT:
+		case V4L2_SEL_TGT_CROP_BOUNDS:
+			return 0;
+		case V4L2_SEL_TGT_CROP:
+			if (hantro_postproc_crop_valid(ctx, ctx->src_fmt.width,
+							ctx->src_fmt.height)) {
+				sel->r.width = ctx->crop_w;
+				sel->r.height = ctx->crop_h;
+			}
+			return 0;
+		default:
+			return -EINVAL;
+		}
+	}
+
 	/* Crop only supported on source. */
 	if (sel->type != V4L2_BUF_TYPE_VIDEO_OUTPUT)
 		return -EINVAL;
@@ -685,6 +868,66 @@ static int vidioc_s_selection(struct file *file, void *priv,
 	struct hantro_ctx *ctx = fh_to_ctx(priv);
 	struct v4l2_rect *rect = &sel->r;
 	struct vb2_queue *vq;
+
+	/*
+	 * Letterbox: the rectangle of the CAPTURE buffer that gets the scaled picture. The
+	 * buffer is cleared at allocation, so this must precede REQBUFS.
+	 */
+	if (!ctx->is_encoder && ctx->dev->variant->pp_scaler &&
+	    sel->type == V4L2_BUF_TYPE_VIDEO_CAPTURE) {
+		u32 w, h;
+
+		if (sel->target != V4L2_SEL_TGT_COMPOSE)
+			return -EINVAL;
+		if (vb2_is_busy(v4l2_m2m_get_dst_vq(ctx->fh.m2m_ctx)))
+			return -EBUSY;
+		if (rect->left < 0 || rect->top < 0 ||
+		    rect->left + rect->width > ctx->dst_fmt.width ||
+		    rect->top + rect->height > ctx->dst_fmt.height)
+			return -ERANGE;
+		w = rect->width;
+		h = rect->height;
+		hantro_postproc_try_size(ctx, &w, &h, true, true);
+		rect->left &= ~1;
+		rect->top &= ~1;
+		if (rect->left + w > ctx->dst_fmt.width || rect->top + h > ctx->dst_fmt.height)
+			return -ERANGE;
+		rect->width = w;
+		rect->height = h;
+		if (!rect->left && !rect->top &&
+		    w == ctx->dst_fmt.width && h == ctx->dst_fmt.height) {
+			hantro_set_compose(ctx, NULL);
+		} else {
+			hantro_set_compose(ctx, rect);
+			ctx->need_postproc = true;
+		}
+		return 0;
+	}
+
+	/*
+	 * Decoder with a PP scaler: the stateless H.264 SPS control has no frame crop, so the
+	 * application passes the visible size here (OUTPUT CROP, origin 0, right/bottom crop
+	 * inside the last macroblocks, sizes multiple of 8).  The PP scaler then reads only
+	 * that part.  Anything else resets to the full coded picture.
+	 */
+	if (!ctx->is_encoder && ctx->dev->variant->pp_scaler &&
+	    sel->type == V4L2_BUF_TYPE_VIDEO_OUTPUT) {
+		if (sel->target != V4L2_SEL_TGT_CROP)
+			return -EINVAL;
+		if (vb2_is_streaming(v4l2_m2m_get_src_vq(ctx->fh.m2m_ctx)))
+			return -EBUSY;
+		if (rect->left || rect->top || ((rect->width | rect->height) & 7) ||
+		    round_up(rect->width, MB_DIM) != ctx->src_fmt.width ||
+		    round_up(rect->height, MB_DIM) != ctx->src_fmt.height) {
+			rect->left = 0;
+			rect->top = 0;
+			rect->width = ctx->src_fmt.width;
+			rect->height = ctx->src_fmt.height;
+		}
+		ctx->crop_w = rect->width;
+		ctx->crop_h = rect->height;
+		return 0;
+	}
 
 	/* Crop only supported on source. */
 	if (sel->type != V4L2_BUF_TYPE_VIDEO_OUTPUT)
@@ -725,6 +968,57 @@ static const struct v4l2_event hantro_eos_event = {
 	.type = V4L2_EVENT_EOS
 };
 
+static int vidioc_try_decoder_cmd(struct file *file, void *priv,
+				  struct v4l2_decoder_cmd *dc)
+{
+	struct hantro_ctx *ctx = fh_to_ctx(priv);
+
+	/* JPEG is stateful style: STOP and START with a LAST buffer */
+	if (hantro_is_jpeg_dec(ctx))
+		return v4l2_m2m_ioctl_try_decoder_cmd(file, priv, dc);
+	return v4l2_m2m_ioctl_stateless_try_decoder_cmd(file, priv, dc);
+}
+
+static int vidioc_decoder_cmd(struct file *file, void *priv,
+			      struct v4l2_decoder_cmd *dc)
+{
+	struct hantro_ctx *ctx = fh_to_ctx(priv);
+	int ret;
+
+	if (!hantro_is_jpeg_dec(ctx))
+		return v4l2_m2m_ioctl_stateless_decoder_cmd(file, priv, dc);
+
+	ret = v4l2_m2m_ioctl_try_decoder_cmd(file, priv, dc);
+	if (ret < 0)
+		return ret;
+
+	/* STOP during a pending source change: CAPTURE STREAMOFF would wipe it, redo it at restart */
+	if (dc->cmd == V4L2_DEC_CMD_STOP && ctx->jpeg_src_chg) {
+		ctx->jpeg_stop_pending = true;
+		return 0;
+	}
+	if (dc->cmd == V4L2_DEC_CMD_START)
+		ctx->jpeg_stop_pending = false;
+
+	/*
+	 * No streaming check: userspace may send STOP while the CAPTURE queue is
+	 * still being set up. The m2m helper then marks the last queued OUTPUT
+	 * buffer, or the next CAPTURE one.
+	 */
+	ret = v4l2_m2m_ioctl_decoder_cmd(file, priv, dc);
+	if (ret < 0)
+		return ret;
+
+	if (dc->cmd == V4L2_DEC_CMD_STOP &&
+	    v4l2_m2m_has_stopped(ctx->fh.m2m_ctx))
+		v4l2_event_queue_fh(&ctx->fh, &hantro_eos_event);
+
+	if (dc->cmd == V4L2_DEC_CMD_START)
+		vb2_clear_last_buffer_dequeued(&ctx->fh.m2m_ctx->cap_q_ctx.q);
+
+	return 0;
+}
+
 static int vidioc_encoder_cmd(struct file *file, void *priv,
 			      struct v4l2_encoder_cmd *ec)
 {
@@ -753,6 +1047,105 @@ static int vidioc_encoder_cmd(struct file *file, void *priv,
 	return 0;
 }
 
+static const struct v4l2_event hantro_src_ch_event = {
+	.type = V4L2_EVENT_SOURCE_CHANGE,
+	.u.src_change.changes = V4L2_EVENT_SRC_CH_RESOLUTION,
+};
+
+/* Return @vbuf to userspace as an empty buffer flagged LAST */
+static void hantro_return_empty_last(struct hantro_ctx *ctx, struct vb2_v4l2_buffer *vbuf)
+{
+	unsigned int i;
+
+	for (i = 0; i < vbuf->vb2_buf.num_planes; i++)
+		vb2_set_plane_payload(&vbuf->vb2_buf, i, 0);
+	vbuf->field = V4L2_FIELD_NONE;
+	vbuf->sequence = ctx->sequence_cap++;
+	v4l2_m2m_last_buffer_done(ctx->fh.m2m_ctx, vbuf);
+}
+
+/* The CAPTURE buffers that follow are the last of the old size: tag the next one LAST */
+static void hantro_jpeg_set_last(struct hantro_ctx *ctx)
+{
+	struct v4l2_m2m_ctx *m2m = ctx->fh.m2m_ctx;
+	struct vb2_v4l2_buffer *dst;
+
+	dst = v4l2_m2m_dst_buf_remove(m2m);
+	if (!dst) {
+		m2m->is_draining = true;
+		m2m->next_buf_last = true;
+		return;
+	}
+	hantro_return_empty_last(ctx, dst);
+}
+
+/*
+ * JPEG decoder (stateful style, as mxc-jpeg): the first image, or an image of another size,
+ * was found in the stream.  Rewrite the OUTPUT/CAPTURE formats for the new size when it
+ * differs (the CAPTURE pixel format is kept, the CAPTURE size returns to the native one),
+ * send SOURCE_CHANGE, and hold the jobs until userspace has restarted CAPTURE.  While
+ * CAPTURE streams, the next free CAPTURE buffer is returned empty with LAST so that
+ * userspace can tell where the old size ends.
+ */
+void hantro_jpeg_source_change(struct hantro_ctx *ctx, u32 w, u32 h)
+{
+	u32 fourcc = ctx->dst_fmt.pixelformat;
+
+	if (ALIGN(w, MB_DIM) != ctx->src_fmt.width || ALIGN(h, MB_DIM) != ctx->src_fmt.height) {
+		ctx->src_fmt.width = ALIGN(w, MB_DIM);
+		ctx->src_fmt.height = ALIGN(h, MB_DIM);
+		ctx->crop_w = ALIGN(w, 8);
+		ctx->crop_h = ALIGN(h, 8);
+
+		ctx->jpeg_chg_apply = true;
+		hantro_reset_raw_fmt(ctx, hantro_get_format_depth(ctx->src_fmt.pixelformat), true);
+		if (fourcc != ctx->dst_fmt.pixelformat && hantro_find_format(ctx, fourcc)) {
+			struct v4l2_pix_format_mplane f = ctx->dst_fmt;
+
+			f.pixelformat = fourcc;
+			hantro_set_fmt_cap(ctx, &f);
+		}
+		ctx->jpeg_chg_apply = false;
+	}
+
+	/* a STOP already issued would be lost with the CAPTURE restart: replay it then */
+	if (ctx->fh.m2m_ctx->is_draining)
+		ctx->jpeg_stop_pending = true;
+	ctx->jpeg_src_chg = true;
+	v4l2_event_queue_fh(&ctx->fh, &hantro_src_ch_event);
+	if (vb2_is_streaming(v4l2_m2m_get_dst_vq(ctx->fh.m2m_ctx)))
+		hantro_jpeg_set_last(ctx);
+}
+
+static int vidioc_subscribe_event(struct v4l2_fh *fh, const struct v4l2_event_subscription *sub)
+{
+	struct hantro_ctx *ctx = container_of(fh, struct hantro_ctx, fh);
+	int ret;
+
+	switch (sub->type) {
+	case V4L2_EVENT_EOS:
+		return v4l2_event_subscribe(fh, sub, 2, NULL);
+	case V4L2_EVENT_SOURCE_CHANGE:
+		if (ctx->is_encoder)
+			return -EINVAL;
+		ret = v4l2_src_change_event_subscribe(fh, sub);
+		if (!ret)
+			ctx->jpeg_src_chg_sub = true;
+		return ret;
+	default:
+		return v4l2_ctrl_subscribe_event(fh, sub);
+	}
+}
+
+static int vidioc_unsubscribe_event(struct v4l2_fh *fh, const struct v4l2_event_subscription *sub)
+{
+	struct hantro_ctx *ctx = container_of(fh, struct hantro_ctx, fh);
+
+	if (sub->type == V4L2_EVENT_SOURCE_CHANGE || sub->type == V4L2_EVENT_ALL)
+		ctx->jpeg_src_chg_sub = false;
+	return v4l2_event_unsubscribe(fh, sub);
+}
+
 const struct v4l2_ioctl_ops hantro_ioctl_ops = {
 	.vidioc_querycap = vidioc_querycap,
 	.vidioc_enum_framesizes = vidioc_enum_framesizes,
@@ -774,8 +1167,8 @@ const struct v4l2_ioctl_ops hantro_ioctl_ops = {
 	.vidioc_create_bufs = v4l2_m2m_ioctl_create_bufs,
 	.vidioc_expbuf = v4l2_m2m_ioctl_expbuf,
 
-	.vidioc_subscribe_event = v4l2_ctrl_subscribe_event,
-	.vidioc_unsubscribe_event = v4l2_event_unsubscribe,
+	.vidioc_subscribe_event = vidioc_subscribe_event,
+	.vidioc_unsubscribe_event = vidioc_unsubscribe_event,
 
 	.vidioc_streamon = v4l2_m2m_ioctl_streamon,
 	.vidioc_streamoff = v4l2_m2m_ioctl_streamoff,
@@ -783,8 +1176,8 @@ const struct v4l2_ioctl_ops hantro_ioctl_ops = {
 	.vidioc_g_selection = vidioc_g_selection,
 	.vidioc_s_selection = vidioc_s_selection,
 
-	.vidioc_decoder_cmd = v4l2_m2m_ioctl_stateless_decoder_cmd,
-	.vidioc_try_decoder_cmd = v4l2_m2m_ioctl_stateless_try_decoder_cmd,
+	.vidioc_decoder_cmd = vidioc_decoder_cmd,
+	.vidioc_try_decoder_cmd = vidioc_try_decoder_cmd,
 
 	.vidioc_try_encoder_cmd = v4l2_m2m_ioctl_try_encoder_cmd,
 	.vidioc_encoder_cmd = vidioc_encoder_cmd,
@@ -805,6 +1198,7 @@ hantro_queue_setup(struct vb2_queue *vq, unsigned int *num_buffers,
 		break;
 	case V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE:
 		pixfmt = &ctx->src_fmt;
+		ctx->jpeg_initial_evt = hantro_is_jpeg_dec(ctx);
 		break;
 	default:
 		vpu_err("invalid queue type: %d\n", vq->type);
@@ -845,6 +1239,38 @@ hantro_buf_plane_check(struct vb2_buffer *vb,
 	return 0;
 }
 
+/* Letterbox: paint the whole (MMAP) buffer once, the PP only writes inside COMPOSE */
+static int hantro_buf_init(struct vb2_buffer *vb)
+{
+	struct hantro_ctx *ctx = vb2_get_drv_priv(vb->vb2_queue);
+	const struct v4l2_pix_format_mplane *f = &ctx->dst_fmt;
+	size_t size, luma;
+	u8 *p;
+
+	/*
+	 * Imported (DMABUF) buffers are not painted: they may be a canvas shared by several
+	 * contexts (split screen), whose owner clears it once; painting here would erase the
+	 * pictures the others have already written.
+	 */
+	if (ctx->is_encoder || vb->type != V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE ||
+	    vb->memory == V4L2_MEMORY_DMABUF || !ctx->compose.width)
+		return 0;
+
+	p = vb2_plane_vaddr(vb, 0);
+	if (!p)
+		return -ENOMEM;
+	size = vb2_plane_size(vb, 0);
+	if (ctx->vpu_dst_fmt->fourcc == V4L2_PIX_FMT_NV12) {
+		/* Black: Y = 16, UV = 128 */
+		luma = min_t(size_t, size, f->plane_fmt[0].bytesperline * f->height);
+		memset(p, 16, luma);
+		memset(p + luma, 128, size - luma);
+	} else {
+		memset(p, 0, size);
+	}
+	return 0;
+}
+
 static int hantro_buf_prepare(struct vb2_buffer *vb)
 {
 	struct vb2_queue *vq = vb->vb2_queue;
@@ -856,9 +1282,16 @@ static int hantro_buf_prepare(struct vb2_buffer *vb)
 		pix_fmt = &ctx->src_fmt;
 	else
 		pix_fmt = &ctx->dst_fmt;
-	ret = hantro_buf_plane_check(vb, pix_fmt);
-	if (ret)
-		return ret;
+	/*
+	 * While a JPEG source change waits for CAPTURE to restart, the old buffers may still be
+	 * queued back (the LAST one, buffers gst returns to its pool): accept them, STREAMOFF
+	 * returns them.  The job checks the size of the buffer it writes into.
+	 */
+	if (!(V4L2_TYPE_IS_CAPTURE(vq->type) && ctx->jpeg_src_chg)) {
+		ret = hantro_buf_plane_check(vb, pix_fmt);
+		if (ret)
+			return ret;
+	}
 	/*
 	 * Buffer's bytesused must be written by driver for CAPTURE buffers.
 	 * (for OUTPUT buffers, if userspace passes 0 bytesused, v4l2-core sets
@@ -868,7 +1301,8 @@ static int hantro_buf_prepare(struct vb2_buffer *vb)
 		if (ctx->is_encoder)
 			vb2_set_plane_payload(vb, 0, 0);
 		else
-			vb2_set_plane_payload(vb, 0, pix_fmt->plane_fmt[0].sizeimage);
+			vb2_set_plane_payload(vb, 0, min_t(unsigned long, pix_fmt->plane_fmt[0].sizeimage,
+						   vb2_plane_size(vb, 0)));
 	}
 
 	return 0;
@@ -882,17 +1316,24 @@ static void hantro_buf_queue(struct vb2_buffer *vb)
 	if (V4L2_TYPE_IS_CAPTURE(vb->vb2_queue->type) &&
 	    vb2_is_streaming(vb->vb2_queue) &&
 	    v4l2_m2m_dst_buf_is_last(ctx->fh.m2m_ctx)) {
-		unsigned int i;
-
-		for (i = 0; i < vb->num_planes; i++)
-			vb2_set_plane_payload(vb, i, 0);
-
-		vbuf->field = V4L2_FIELD_NONE;
-		vbuf->sequence = ctx->sequence_cap++;
-
-		v4l2_m2m_last_buffer_done(ctx->fh.m2m_ctx, vbuf);
-		v4l2_event_queue_fh(&ctx->fh, &hantro_eos_event);
+		hantro_return_empty_last(ctx, vbuf);
+		if (!ctx->jpeg_src_chg)
+			v4l2_event_queue_fh(&ctx->fh, &hantro_eos_event);
 		return;
+	}
+
+	/* JPEG: announce the stream size with the first image, before CAPTURE is set up */
+	if (V4L2_TYPE_IS_OUTPUT(vb->vb2_queue->type) && ctx->jpeg_initial_evt) {
+		u32 w, h;
+
+		if (vb2_is_streaming(v4l2_m2m_get_dst_vq(ctx->fh.m2m_ctx)))
+			ctx->jpeg_initial_evt = false;
+		else if (!ctx->jpeg_src_chg_sub)
+			ctx->jpeg_initial_evt = false;
+		else if (!hantro_jpeg_dec_peek(vb, &w, &h)) {
+			ctx->jpeg_initial_evt = false;
+			hantro_jpeg_source_change(ctx, w, h);
+		}
 	}
 
 	v4l2_m2m_buf_queue(ctx->fh.m2m_ctx, vbuf);
@@ -912,10 +1353,19 @@ static int hantro_start_streaming(struct vb2_queue *q, unsigned int count)
 
 	v4l2_m2m_update_start_streaming_state(ctx->fh.m2m_ctx, q);
 
-	if (V4L2_TYPE_IS_OUTPUT(q->type))
+	if (V4L2_TYPE_IS_OUTPUT(q->type)) {
 		ctx->sequence_out = 0;
-	else
+	} else {
 		ctx->sequence_cap = 0;
+		ctx->jpeg_src_chg = false;
+		ctx->jpeg_initial_evt = false;
+		if (ctx->jpeg_stop_pending) {
+			struct v4l2_decoder_cmd dc = { .cmd = V4L2_DEC_CMD_STOP };
+
+			ctx->jpeg_stop_pending = false;
+			v4l2_m2m_decoder_cmd(NULL, ctx->fh.m2m_ctx, &dc);
+		}
+	}
 
 	if (hantro_vq_is_coded(q)) {
 		enum hantro_codec_mode codec_mode;
@@ -933,8 +1383,13 @@ static int hantro_start_streaming(struct vb2_queue *q, unsigned int count)
 				return ret;
 		}
 
+		if (!hantro_postproc_scale_ok(ctx)) {
+			vpu_err("mixed up/down scaling is not supported\n");
+			ret = -EINVAL;
+			goto err_codec_exit;
+		}
 		if (hantro_needs_postproc(ctx, ctx->vpu_dst_fmt)) {
-			ret = hantro_postproc_alloc(ctx);
+			ret = hantro_postproc_init(ctx);
 			if (ret)
 				goto err_codec_exit;
 		}
@@ -1009,6 +1464,7 @@ static int hantro_buf_out_validate(struct vb2_buffer *vb)
 
 const struct vb2_ops hantro_queue_ops = {
 	.queue_setup = hantro_queue_setup,
+	.buf_init = hantro_buf_init,
 	.buf_prepare = hantro_buf_prepare,
 	.buf_queue = hantro_buf_queue,
 	.buf_out_validate = hantro_buf_out_validate,

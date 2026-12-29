@@ -187,8 +187,17 @@ static void device_run(void *priv)
 
 	v4l2_m2m_buf_copy_metadata(src, dst, true);
 
-	if (ctx->codec_ops->run(ctx))
-		goto err_cancel_job;
+	ret = ctx->codec_ops->run(ctx);
+	if (ret == -EAGAIN) {
+		/* JPEG source change: nothing was started, the buffers stay queued */
+		pm_runtime_mark_last_busy(ctx->dev->dev);
+		pm_runtime_put_autosuspend(ctx->dev->dev);
+		clk_bulk_disable(ctx->dev->variant->num_clocks, ctx->dev->clocks);
+		v4l2_m2m_job_finish(ctx->dev->m2m_dev, ctx->fh.m2m_ctx);
+		return;
+	}
+	if (ret)
+		hantro_job_finish(ctx->dev, ctx, VB2_BUF_STATE_ERROR);
 
 	return;
 
@@ -196,8 +205,17 @@ err_cancel_job:
 	hantro_job_finish_no_pm(ctx->dev, ctx, VB2_BUF_STATE_ERROR);
 }
 
+/* No job while a JPEG source change waits for userspace to restart CAPTURE */
+static int hantro_job_ready(void *priv)
+{
+	struct hantro_ctx *ctx = priv;
+
+	return !ctx->jpeg_src_chg;
+}
+
 static const struct v4l2_m2m_ops vpu_m2m_ops = {
 	.device_run = device_run,
+	.job_ready = hantro_job_ready,
 };
 
 static int
@@ -217,8 +235,10 @@ queue_init(void *priv, struct vb2_queue *src_vq, struct vb2_queue *dst_vq)
 	 * for faster allocation. Also, no CPU access on the source queue,
 	 * so no kernel mapping needed.
 	 */
-	src_vq->dma_attrs = DMA_ATTR_ALLOC_SINGLE_PAGES |
-			    DMA_ATTR_NO_KERNEL_MAPPING;
+	src_vq->dma_attrs = DMA_ATTR_ALLOC_SINGLE_PAGES;
+	/* The JPEG decoder parses the headers on the CPU */
+	if (ctx->is_encoder || !(ctx->dev->variant->codec & HANTRO_JPEG_DECODER))
+		src_vq->dma_attrs |= DMA_ATTR_NO_KERNEL_MAPPING;
 	src_vq->buf_struct_size = sizeof(struct v4l2_m2m_buffer);
 	src_vq->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
 	src_vq->lock = &ctx->dev->vpu_mutex;
